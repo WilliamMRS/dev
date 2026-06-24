@@ -67,13 +67,39 @@ def backtest(df: pd.DataFrame, args) -> dict:
     bars_per_hour = 60 / args.interval
     win_24h = int(round(24 * bars_per_hour))
     win_48h = int(round(48 * bars_per_hour))
+    ma_win = int(round(args.ma_window * bars_per_hour))
+    trend_win = int(round(args.trend_window * bars_per_hour))
 
     close = df["close"]
-    ret_24h = close / close.shift(win_24h) - 1.0
-    ret_48h = close / close.shift(win_48h) - 1.0
 
-    sell_sig = ret_24h >= args.sell_threshold
-    buy_sig = ret_48h <= -args.buy_threshold
+    if args.anchor == "ma":
+        # Deviation from a rolling "fair value" mean. Because the mean rises
+        # with a bull market, a steady climb stops looking "extended" — only
+        # genuine spikes ABOVE trend trigger a sell. This is the main fix for
+        # overselling (and missing upside) in a trending market.
+        mean = close.rolling(ma_win, min_periods=ma_win).mean()
+        sell_sig = close >= mean * (1 + args.sell_threshold)
+        buy_sig = close <= mean * (1 - args.buy_threshold)
+        warmup = ma_win
+    else:
+        # Absolute rolling-return anchor (the original 24h/48h rules).
+        ret_24h = close / close.shift(win_24h) - 1.0
+        ret_48h = close / close.shift(win_48h) - 1.0
+        sell_sig = ret_24h >= args.sell_threshold
+        buy_sig = ret_48h <= -args.buy_threshold
+        warmup = max(win_24h, win_48h)
+
+    # Optional trend filter: don't sell into a confirmed uptrend. Suppresses
+    # sell signals while price is above a long MA that is itself rising.
+    if args.trend_filter:
+        trend_ma = close.rolling(trend_win, min_periods=trend_win).mean()
+        rising = trend_ma > trend_ma.shift(max(1, trend_win // 4))
+        in_uptrend = ((close > trend_ma) & rising).fillna(False)
+        sell_sig = sell_sig & ~in_uptrend
+        warmup = max(warmup, trend_win + trend_win // 4)
+
+    sell_sig = sell_sig.fillna(False)
+    buy_sig = buy_sig.fillna(False)
 
     # Edge detection: true only on the bar where the signal turns on.
     sell_edge = sell_sig & ~sell_sig.shift(1, fill_value=False)
@@ -84,13 +110,18 @@ def backtest(df: pd.DataFrame, args) -> dict:
     fee = float(args.fee)
     trades = []
 
+    # Permanent core: never sell SOL below this many coins, so a fraction of
+    # the original position always rides a bull market. 0 = disabled.
+    core_floor = 0.0
+
     # Start fully invested (typical "I already hold SOL" starting point),
     # unless --start-flat is passed.
-    start_idx = max(win_24h, win_48h)
+    start_idx = warmup
     if not args.start_flat:
         price0 = close.iloc[start_idx]
         coins = (cash * (1 - fee)) / price0
         cash = 0.0
+        core_floor = args.core_fraction * coins
         trades.append((close.index[start_idx], "INIT BUY", price0, coins, cash))
 
     equity_curve = []
@@ -99,16 +130,22 @@ def backtest(df: pd.DataFrame, args) -> dict:
         price = close.iloc[i]
 
         if i >= start_idx:
-            if sell_edge.iloc[i] and coins > 0:
-                sell_coins = coins * args.sell_fraction
-                proceeds = sell_coins * price * (1 - fee)
-                coins -= sell_coins
-                cash += proceeds
-                trades.append((idx[i], "SELL 50%", price, coins, cash))
+            if sell_edge.iloc[i] and coins > core_floor:
+                # Sell the configured fraction, but never below the core floor.
+                sell_coins = min(coins * args.sell_fraction, coins - core_floor)
+                if sell_coins > 1e-12:
+                    proceeds = sell_coins * price * (1 - fee)
+                    coins -= sell_coins
+                    cash += proceeds
+                    label = f"SELL {args.sell_fraction:.0%}"
+                    trades.append((idx[i], label, price, coins, cash))
             elif buy_edge.iloc[i] and cash > 0:
                 bought = (cash * (1 - fee)) / price
                 coins += bought
                 cash = 0.0
+                # Establish the core on the first buy when starting flat.
+                if core_floor == 0.0 and args.core_fraction > 0:
+                    core_floor = args.core_fraction * coins
                 trades.append((idx[i], "BUY", price, coins, cash))
 
         equity_curve.append(cash + coins * price)
@@ -177,6 +214,21 @@ def main() -> int:
                     help="48h drop that triggers a buy (default 0.05 = 5%%)")
     ap.add_argument("--sell-fraction", type=float, default=0.50,
                     help="Fraction of holdings to sell on a sell signal (default 0.5)")
+    ap.add_argument("--anchor", choices=["return", "ma"], default="return",
+                    help="Signal anchor: 'return' = absolute 24h/48h moves "
+                         "(original); 'ma' = deviation from a rolling mean "
+                         "(adapts to bull markets, recommended)")
+    ap.add_argument("--ma-window", type=float, default=168,
+                    help="Hours for the mean in --anchor ma (default 168 = 7d)")
+    ap.add_argument("--core-fraction", type=float, default=0.0,
+                    help="Never sell below this fraction of the starting "
+                         "position — a permanent core that keeps bull upside "
+                         "(e.g. 0.5). Default 0 = disabled")
+    ap.add_argument("--trend-filter", action="store_true",
+                    help="Suppress sells while a long MA is rising (don't fade "
+                         "a confirmed uptrend)")
+    ap.add_argument("--trend-window", type=float, default=480,
+                    help="Hours for the trend-filter MA (default 480 = 20d)")
     ap.add_argument("--start-flat", action="store_true",
                     help="Start in cash instead of fully invested in SOL")
     ap.add_argument("--show-trades", action="store_true", help="Print the trade log")
