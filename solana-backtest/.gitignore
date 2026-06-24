@@ -1,0 +1,5 @@
+# Market data dumps — don't commit (large, redownloadable)
+data/*.csv
+!data/.gitkeep
+__pycache__/
+*.pyc
